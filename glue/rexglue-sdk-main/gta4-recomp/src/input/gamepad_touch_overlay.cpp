@@ -55,9 +55,8 @@ constexpr float kFaceCaptureScale = 1.50f;
 // screen and strictly above Y's padded hitbox (Y center 0.703 - 0.078 = 0.625).
 constexpr float kRightStickMinSpawnX = 0.50f;
 constexpr float kRightStickMaxSpawnY = 0.62f;
-constexpr float kRightStickDefaultSensitivity = 0.70f;
-constexpr float kRightStickAimSensitivity = 1.00f;
-constexpr uint8_t kAimTriggerThreshold = 30;
+constexpr float kRightStickDefaultSensitivity = 1.00f;
+constexpr float kRightStickVehicleSensitivity = 0.70f;
 
 // Grey and see-through, so the overlay does not hide the game.
 constexpr ImU32 kFill = IM_COL32(90, 90, 90, 55);
@@ -404,13 +403,16 @@ bool ReadGamepadTouchOverlay(uint32_t user, rex::input::X_INPUT_GAMEPAD* output)
     stick_y[0] = s.stick_y[0];
     stick_y[1] = s.stick_y[1];
   }
-  const bool on_foot_gameplay =
+  const bool in_vehicle_gameplay =
       context.valid && context.gameplay_allowed &&
-      context.base_mode == ContextTouchMode::kOnFoot;
-  const bool aiming_on_foot =
-      on_foot_gameplay && (triggers[0] > kAimTriggerThreshold || context.aiming);
+      (context.base_mode == ContextTouchMode::kVehicleAutomobile ||
+       context.base_mode == ContextTouchMode::kVehicleBike ||
+       context.base_mode == ContextTouchMode::kVehicleBoat ||
+       context.base_mode == ContextTouchMode::kVehicleHelicopter ||
+       context.base_mode == ContextTouchMode::kVehicleDriverUnknown ||
+       context.base_mode == ContextTouchMode::kVehiclePassenger);
   const float right_sensitivity =
-      aiming_on_foot ? kRightStickAimSensitivity : kRightStickDefaultSensitivity;
+      in_vehicle_gameplay ? kRightStickVehicleSensitivity : kRightStickDefaultSensitivity;
   // Radial dead zone per stick; screen Y points down, the pad's up.
   const auto stick = [&](int i, int16_t* x_out, int16_t* y_out, float sensitivity) {
     const float x = stick_x[i], y = stick_y[i];
