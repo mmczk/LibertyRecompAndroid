@@ -46,7 +46,11 @@
 #include <rex/thread/atomic.h>
 #include <rex/thread/mutex.h>
 
+#if defined(__ANDROID__)
+REXCVAR_DEFINE_UINT32(kernel_spinlock_spins, 16, "Kernel",
+#else
 REXCVAR_DEFINE_UINT32(kernel_spinlock_spins, 64, "Kernel",
+#endif
                       "Rounds a contended guest spinlock waits on the CPU (watching the lock "
                       "word) before it starts giving up its time slice; 0 yields at once");
 

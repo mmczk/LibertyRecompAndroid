@@ -225,7 +225,11 @@ REXCVAR_DEFINE_BOOL(gta4_native_frame_timeline, false, "GTA IV/Diagnostics",
                     "Log per-frame stage times (guest present, worker handoff, recorder start, "
                     "queue submit, publish end) on CLOCK_MONOTONIC, to join with SurfaceFlinger's "
                     "frame-ready times");
+#if defined(__ANDROID__)
+REXCVAR_DEFINE_UINT32(gta4_native_shadow_min_indices, 150, "GTA IV/Graphics/Shadows",
+#else
 REXCVAR_DEFINE_UINT32(gta4_native_shadow_min_indices, 0, "GTA IV/Graphics/Shadows",
+#endif
                       "Skip indexed draws with fewer indices than this in the shadow map passes "
                       "(0 = draw everything)");
 REXCVAR_DEFINE_BOOL(gta4_native_water_occlusion_queries, false, "GTA IV/Graphics/Reflections",

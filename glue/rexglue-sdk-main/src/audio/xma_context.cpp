@@ -59,7 +59,7 @@ namespace rex::audio {
 
 namespace {
 
-constexpr size_t kXmaDecodeCacheMaxBytes = 128ull * 1024ull * 1024ull;  // 128 MiB
+constexpr size_t kXmaDecodeCacheMaxBytes = 512ull * 1024ull * 1024ull;  // 512 MiB
 constexpr size_t kXmaFramePaddingBytes = 64;
 
 struct XmaFrameHash {
@@ -258,20 +258,10 @@ struct XmaDecodeTelemetry {
         const double hit_pct = 100.0 * double(ch + sh) / double(c);
         const double avg_miss_us = m ? (double(ns) / 1000.0 / double(m)) : 0.0;
         const double cache_mb = double(bytes) / (1024.0 * 1024.0);
-#if defined(__ANDROID__)
-        __android_log_print(
-            ANDROID_LOG_WARN, "LibertyRecomp",
-            "xma-decode-10s: calls=%llu cache_hits=%llu silent_hits=%llu (%.1f%%) "
-            "misses=%llu primes=%llu decode_ms=%.2f avg_miss_us=%.1f entries=%zu cache_mb=%.1f",
-            static_cast<unsigned long long>(c), static_cast<unsigned long long>(ch),
-            static_cast<unsigned long long>(sh), hit_pct, static_cast<unsigned long long>(m),
-            static_cast<unsigned long long>(p), ms, avg_miss_us, entries, cache_mb);
-#else
-        REXAPU_WARN(
+        REXAPU_INFO(
             "xma-decode-10s: calls={} cache_hits={} silent_hits={} ({:.1f}%) "
             "misses={} primes={} decode_ms={:.2f} avg_miss_us={:.1f} entries={} cache_mb={:.1f}",
             c, ch, sh, hit_pct, m, p, ms, avg_miss_us, entries, cache_mb);
-#endif
       }
     }
   }

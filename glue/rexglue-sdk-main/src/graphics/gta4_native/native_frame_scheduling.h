@@ -12,7 +12,7 @@ namespace rex::graphics::gta4_native {
 // that the title cycles across frames.
 inline constexpr uint32_t kNativeTextureEvictionGraceFrames = 1800;
 inline constexpr uint32_t kNativeTextureCacheRetentionFrames = 600;
-inline constexpr uint32_t kNativeTextureCacheRetentionFramesHighRam = 1800;
+inline constexpr uint32_t kNativeTextureCacheRetentionFramesHighRam = 3600;
 inline constexpr uint32_t kNativeTextureBudgetReserveDivisor = 10;
 inline constexpr uint32_t kNativeTextureBudgetPollFrames = 120;
 inline constexpr uint32_t kNativeTextureBudgetPollPhaseFrames = 40;
