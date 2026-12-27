@@ -126,9 +126,9 @@ TEST_CASE("GTA IV native texture eviction protects references and handles frame 
   REQUIRE_FALSE(gta4::ShouldEvictNativeTextureCandidate(false, true, 2000, 2000, kGrace));
   REQUIRE(gta4::ShouldEvictNativeTextureCandidate(false, true, 2000, 2000, 0));
   REQUIRE_FALSE(gta4::ShouldEvictNativeTextureCandidate(false, false, 999, 1000, kGrace));
-  REQUIRE_FALSE(gta4::ShouldEvictNativeTextureCandidate(false, false, 1200, 1000, kGrace));
-  REQUIRE(gta4::ShouldEvictNativeTextureCandidate(false, false, 2000, 1000, kGrace));
-  REQUIRE(gta4::ShouldEvictNativeTextureCandidate(false, true, 2000, 1000, kGrace));
+  REQUIRE_FALSE(gta4::ShouldEvictNativeTextureCandidate(false, false, 1000 + kGrace, 1000, kGrace));
+  REQUIRE(gta4::ShouldEvictNativeTextureCandidate(false, false, 1000 + kGrace + 1, 1000, kGrace));
+  REQUIRE(gta4::ShouldEvictNativeTextureCandidate(false, true, 1000 + kGrace + 1, 1000, kGrace));
 }
 
 TEST_CASE("GTA IV native buffer cache reclaims only unreferenced old or over-budget entries") {

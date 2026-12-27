@@ -105,6 +105,7 @@ inline constexpr auto kRegistry = std::to_array<Entry>({
     {"gta4_native_frame_complete_signal", Kind::kArchitecture, "", "when the title sees a frame as complete"},
     {"gta4_native_merge_up_max", Kind::kSetting, "", "most patches per merged water draw"},
     {"gta4_native_texture_budget_poll_frames", Kind::kSetting, "", "texture budget check interval"},
+    {"gta4_native_texture_retention_frames", Kind::kSetting, "", "unused texture retention frames (0 = auto)"},
     {"gta4_native_texture_memory_limit_mb", Kind::kSetting, "", "texture heap cap"},
     {"gta4_native_host_fog", Kind::kSetting, "", "host fog"},
     {"gta4_native_host_sun_shafts", Kind::kSetting, "", "host sun shafts"},
@@ -114,6 +115,7 @@ inline constexpr auto kRegistry = std::to_array<Entry>({
     {"gta4_native_loop_watchdog_budget", Kind::kGuard, "", "shader loop iteration budget"},
     // --- Renderer diagnostics ---
     {"gta4_native_debug_force_depth_clamp", Kind::kDiagnostic, "", ""},
+    {"gta4_native_light_test", Kind::kDiagnostic, "off", "local light volume test (off, no-stencil, no-clamp)"},
     {"gta4_native_debug_gpu_attribution", Kind::kDiagnostic, "", ""},
     {"gta4_native_depth_bias_constant_scale", Kind::kDiagnostic, "", ""},
     {"gta4_native_depth_bias_slope_scale", Kind::kDiagnostic, "", ""},
@@ -123,6 +125,7 @@ inline constexpr auto kRegistry = std::to_array<Entry>({
     {"gta4_thread_pinning", Kind::kShortcut, "0", "busiest threads pinned to big cores"},
     {"android_pin_hot_threads", Kind::kShortcut, "false", "hot threads pinned"},
     {"kernel_spinlock_spins", Kind::kShortcut, "0", "guest spinlocks spin before yielding"},
+    {"xma_decode_cache", Kind::kShortcut, "false", "state-safe XMA->PCM frame cache"},
     {"android_perf_hint", Kind::kShortcut, "false", "Android performance hint session"},
     {"android_perf_hint_target_ms", Kind::kSetting, "", "performance hint target"},
     {"android_gpu_turbo", Kind::kSetting, "false", "GPU held at its highest clock"},

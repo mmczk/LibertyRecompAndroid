@@ -10,13 +10,22 @@
 */
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <list>
+#include <unordered_map>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 #include <rex/audio/xma/context.h>
 #include <rex/audio/handoff_trace.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/audio/xma/helpers.h>
 #include "xma_decoder_lifecycle.h"
+#include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
 #include <rex/memory/ring_buffer.h>
@@ -42,7 +51,235 @@ extern "C" {
 // Credits for most of this code goes to:
 // https://github.com/koolkdev/libertyv/blob/master/libav_wrapper/xma2dec.c
 
+REXCVAR_DEFINE_BOOL(xma_decode_cache, true, "Audio",
+                    "State-safe bounded LRU cache for XMA->PCM decoded frames (reduces CPU "
+                    "usage on repeated/silent voices without clicks or pops)");
+
 namespace rex::audio {
+
+namespace {
+
+constexpr size_t kXmaDecodeCacheMaxBytes = 128ull * 1024ull * 1024ull;  // 128 MiB
+constexpr size_t kXmaFramePaddingBytes = 64;
+
+struct XmaFrameHash {
+  uint64_t h1 = 0;
+  uint64_t h2 = 0;
+};
+
+// Two independent 64-bit hashes (FNV-1a + DJB2-xor/mix) for 128-bit frame identity.
+XmaFrameHash HashXmaFrame(uint8_t format, uint32_t frame_size_bits, uint32_t padding_start,
+                          const uint8_t* bytes, size_t size) {
+  uint64_t h1 = 14695981039346656037ull;
+  uint64_t h2 = 0x9E3779B97F4A7C15ull;
+  const auto mix = [&](uint64_t v) {
+    h1 ^= v;
+    h1 *= 1099511628211ull;
+    h2 = (h2 ^ (v + 0x9E3779B97F4A7C15ull + (h2 << 6) + (h2 >> 2))) * 0xBF58476D1CE4E5B9ull;
+  };
+  mix(format);
+  mix(frame_size_bits);
+  mix(padding_start);
+  mix(size);
+  for (size_t i = 0; i < size; ++i) {
+    mix(bytes[i]);
+  }
+  h2 ^= h2 >> 30;
+  if (h1 == 0 && h2 == 0) h1 = 1;  // reserve (0, 0) for "no previous frame"
+  return {h1, h2};
+}
+
+bool AllZeroBytes(const uint8_t* data, size_t size) {
+  size_t i = 0;
+  for (; i + sizeof(uint64_t) <= size; i += sizeof(uint64_t)) {
+    uint64_t word = 0;
+    std::memcpy(&word, data + i, sizeof(word));
+    if (word != 0) return false;
+  }
+  for (; i < size; ++i) {
+    if (data[i] != 0) return false;
+  }
+  return true;
+}
+
+struct XmaCacheKey {
+  uint64_t prev_hash1 = 0;
+  uint64_t prev_hash2 = 0;
+  uint64_t curr_hash1 = 0;
+  uint64_t curr_hash2 = 0;
+  uint16_t frame_size_bits = 0;
+  uint16_t packet_size_bytes = 0;
+  uint8_t padding_start = 0;
+  uint8_t format = 0;
+  uint16_t reserved = 0;
+
+  bool operator==(const XmaCacheKey&) const = default;
+};
+
+struct XmaCacheKeyHash {
+  size_t operator()(const XmaCacheKey& k) const noexcept {
+    uint64_t h = k.curr_hash1 ^ (k.prev_hash1 * 0x9E3779B97F4A7C15ull);
+    h ^= (k.curr_hash2 + 0xBF58476D1CE4E5B9ull) ^ (k.prev_hash2 >> 17);
+    h ^= (uint64_t(k.frame_size_bits) << 32) | (uint64_t(k.packet_size_bytes) << 16) |
+         (uint64_t(k.padding_start) << 8) | uint64_t(k.format);
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33;
+    return size_t(h);
+  }
+};
+
+class XmaDecodeCache {
+ public:
+  struct LookupResult {
+    bool hit = false;
+    bool silent = false;
+  };
+
+  LookupResult Lookup(const XmaCacheKey& key, uint8_t* out_pcm, size_t pcm_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = map_.find(key);
+    if (it == map_.end()) {
+      return {false, false};
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    const Entry& entry = *it->second;
+    if (entry.silent) {
+      return {true, true};
+    }
+    if (entry.pcm.size() != pcm_bytes) {
+      return {false, false};
+    }
+    std::memcpy(out_pcm, entry.pcm.data(), pcm_bytes);
+    return {true, false};
+  }
+
+  void Put(const XmaCacheKey& key, const uint8_t* pcm, size_t pcm_bytes, bool silent) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto it = map_.find(key); it != map_.end()) {
+      lru_.splice(lru_.begin(), lru_, it->second);
+      return;
+    }
+    const size_t entry_bytes = sizeof(Entry) + sizeof(XmaCacheKey) + 64 + (silent ? 0 : pcm_bytes);
+    while (!lru_.empty() && current_bytes_ + entry_bytes > kXmaDecodeCacheMaxBytes) {
+      const auto& victim = lru_.back();
+      current_bytes_ -= victim.accounted_bytes;
+      map_.erase(victim.key);
+      lru_.pop_back();
+    }
+    Entry entry;
+    entry.key = key;
+    entry.silent = silent;
+    entry.accounted_bytes = entry_bytes;
+    if (!silent) {
+      entry.pcm.assign(pcm, pcm + pcm_bytes);
+    }
+    lru_.push_front(std::move(entry));
+    map_.emplace(key, lru_.begin());
+    current_bytes_ += entry_bytes;
+  }
+
+  void Stats(size_t* out_entries, size_t* out_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    *out_entries = map_.size();
+    *out_bytes = current_bytes_;
+  }
+
+ private:
+  struct Entry {
+    XmaCacheKey key{};
+    std::vector<uint8_t> pcm;
+    size_t accounted_bytes = 0;
+    bool silent = false;
+  };
+
+  std::mutex mutex_;
+  std::list<Entry> lru_;
+  std::unordered_map<XmaCacheKey, std::list<Entry>::iterator, XmaCacheKeyHash> map_;
+  size_t current_bytes_ = 0;
+};
+
+XmaDecodeCache g_xma_decode_cache;
+
+// Lightweight 10s telemetry reporting cache hit rate, silent fast-path hits,
+// misses, prime decodes, and actual FFmpeg DecodePacket wall time.
+struct XmaDecodeTelemetry {
+  std::atomic<uint64_t> calls{0};
+  std::atomic<uint64_t> cache_hits{0};
+  std::atomic<uint64_t> silent_hits{0};
+  std::atomic<uint64_t> misses{0};
+  std::atomic<uint64_t> primes{0};
+  std::atomic<uint64_t> decode_ns{0};
+  std::atomic<int64_t> last_report_ns{0};
+
+  static int64_t NowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
+  enum class Outcome { kCacheHit, kSilentHit, kMiss };
+
+  void Record(Outcome outcome, uint64_t elapsed_ns, uint64_t prime_count = 0) {
+    calls.fetch_add(1, std::memory_order_relaxed);
+    switch (outcome) {
+      case Outcome::kCacheHit:
+        cache_hits.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case Outcome::kSilentHit:
+        silent_hits.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case Outcome::kMiss:
+        misses.fetch_add(1, std::memory_order_relaxed);
+        break;
+    }
+    if (prime_count) primes.fetch_add(prime_count, std::memory_order_relaxed);
+    if (elapsed_ns) decode_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    const int64_t now = NowNs();
+    int64_t last = last_report_ns.load(std::memory_order_relaxed);
+    if (last == 0) {
+      last_report_ns.compare_exchange_strong(last, now, std::memory_order_relaxed);
+      return;
+    }
+    constexpr int64_t kReportIntervalNs = 10000000000ll;  // 10s
+    if (now - last >= kReportIntervalNs &&
+        last_report_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+      const uint64_t c = calls.exchange(0, std::memory_order_relaxed);
+      const uint64_t ch = cache_hits.exchange(0, std::memory_order_relaxed);
+      const uint64_t sh = silent_hits.exchange(0, std::memory_order_relaxed);
+      const uint64_t m = misses.exchange(0, std::memory_order_relaxed);
+      const uint64_t p = primes.exchange(0, std::memory_order_relaxed);
+      const uint64_t ns = decode_ns.exchange(0, std::memory_order_relaxed);
+      if (c > 0) {
+        size_t entries = 0;
+        size_t bytes = 0;
+        g_xma_decode_cache.Stats(&entries, &bytes);
+        const double ms = double(ns) / 1e6;
+        const double hit_pct = 100.0 * double(ch + sh) / double(c);
+        const double avg_miss_us = m ? (double(ns) / 1000.0 / double(m)) : 0.0;
+        const double cache_mb = double(bytes) / (1024.0 * 1024.0);
+#if defined(__ANDROID__)
+        __android_log_print(
+            ANDROID_LOG_WARN, "LibertyRecomp",
+            "xma-decode-10s: calls=%llu cache_hits=%llu silent_hits=%llu (%.1f%%) "
+            "misses=%llu primes=%llu decode_ms=%.2f avg_miss_us=%.1f entries=%zu cache_mb=%.1f",
+            static_cast<unsigned long long>(c), static_cast<unsigned long long>(ch),
+            static_cast<unsigned long long>(sh), hit_pct, static_cast<unsigned long long>(m),
+            static_cast<unsigned long long>(p), ms, avg_miss_us, entries, cache_mb);
+#else
+        REXAPU_WARN(
+            "xma-decode-10s: calls={} cache_hits={} silent_hits={} ({:.1f}%) "
+            "misses={} primes={} decode_ms={:.2f} avg_miss_us={:.1f} entries={} cache_mb={:.1f}",
+            c, ch, sh, hit_pct, m, p, ms, avg_miss_us, entries, cache_mb);
+#endif
+      }
+    }
+  }
+};
+
+XmaDecodeTelemetry g_xma_decode_telemetry;
+
+}  // namespace
 
 using stream::BitStream;
 
@@ -235,6 +472,17 @@ void XmaContext::ResetDecoderStreamLocked() {
   remaining_subframe_blocks_in_output_buffer_ = 0;
   loop_frame_output_limit_ = 0;
   loop_start_skip_pending_ = false;
+  ff_state_hash1_ = 0;
+  ff_state_hash2_ = 0;
+  ff_state_format_ = 0;
+  prev_hash1_ = 0;
+  prev_hash2_ = 0;
+  prev_format_ = 0;
+  last_frame_size_ = 0;
+  last_frame_size_bits_ = 0;
+  last_padding_start_ = 0;
+  last_frame_valid_ = false;
+  self_loop_silent_ = false;
   raw_frame_.fill(0);
   input_buffer_.fill(0);
   xma_frame_.fill(0);
@@ -521,13 +769,26 @@ int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
                     "prepare-decoder");
     return result;
   }
-  if (result == 1 && handoff::Enabled()) {
-    ++handoff_codec_epoch_;
-    handoff::Record("xma-reopen", id_,
-                    {handoff_generation_, handoff_codec_epoch_, uint64_t(sample_rate),
-                     uint64_t(channels), uint64_t(reinterpret_cast<uintptr_t>(av_context_)),
-                     uint64_t(reset_requested)},
-                    reset_requested ? "stream-reset" : "format-change");
+  if (result == 1) {
+    ff_state_hash1_ = 0;
+    ff_state_hash2_ = 0;
+    ff_state_format_ = 0;
+    prev_hash1_ = 0;
+    prev_hash2_ = 0;
+    prev_format_ = 0;
+    last_frame_size_ = 0;
+    last_frame_size_bits_ = 0;
+    last_padding_start_ = 0;
+    last_frame_valid_ = false;
+    self_loop_silent_ = false;
+    if (handoff::Enabled()) {
+      ++handoff_codec_epoch_;
+      handoff::Record("xma-reopen", id_,
+                      {handoff_generation_, handoff_codec_epoch_, uint64_t(sample_rate),
+                       uint64_t(channels), uint64_t(reinterpret_cast<uintptr_t>(av_context_)),
+                       uint64_t(reset_requested)},
+                      reset_requested ? "stream-reset" : "format-change");
+    }
   }
   return result;
 }
@@ -731,7 +992,121 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     return;
   }
   PreparePacket(packet_info.current_frame_size_, padding_start);
-  const bool handoff_decoded = DecodePacket(av_context_, av_packet_, av_frame_);
+  const size_t packet_size = av_packet_->size > 0 ? size_t(av_packet_->size) : 0u;
+  const uint8_t format_id = uint8_t((data->sample_rate & 3u) | (data->is_stereo ? 4u : 0u));
+  const size_t pcm_bytes = size_t(kBytesPerFrameChannel) << data->is_stereo;
+  const bool use_cache =
+      REXCVAR_GET(xma_decode_cache) && !handoff::Enabled() && packet_size >= 3 &&
+      packet_size <= xma_frame_.size();
+  const XmaFrameHash curr_hash =
+      HashXmaFrame(format_id, packet_info.current_frame_size_, padding_start, xma_frame_.data(),
+                   packet_size);
+  const bool matches_prev_frame =
+      curr_hash.h1 == prev_hash1_ && curr_hash.h2 == prev_hash2_ && format_id == prev_format_ &&
+      packet_size == last_frame_size_ &&
+      packet_info.current_frame_size_ == last_frame_size_bits_ &&
+      padding_start == last_padding_start_;
+  const auto save_last_frame = [&] {
+    const size_t alloc_size = packet_size + kXmaFramePaddingBytes;
+    if (last_frame_bytes_.size() < alloc_size) {
+      last_frame_bytes_.resize(alloc_size, 0);
+    }
+    std::memcpy(last_frame_bytes_.data(), xma_frame_.data(), packet_size);
+    std::memset(last_frame_bytes_.data() + packet_size, 0, kXmaFramePaddingBytes);
+    last_frame_size_ = uint32_t(packet_size);
+    last_frame_size_bits_ = packet_info.current_frame_size_;
+    last_padding_start_ = padding_start;
+    last_frame_valid_ = true;
+    prev_hash1_ = curr_hash.h1;
+    prev_hash2_ = curr_hash.h2;
+    prev_format_ = format_id;
+  };
+
+  bool cache_hit = false;
+  bool handoff_decoded = false;
+  if (use_cache && self_loop_silent_ && matches_prev_frame) {
+    // (F, F) was already verified silent; raw_frame_ was zeroed above.
+    cache_hit = true;
+    handoff_decoded = true;
+    g_xma_decode_telemetry.Record(XmaDecodeTelemetry::Outcome::kSilentHit, 0);
+  } else if (use_cache) {
+    const XmaCacheKey key{prev_hash1_,
+                          prev_hash2_,
+                          curr_hash.h1,
+                          curr_hash.h2,
+                          uint16_t(packet_info.current_frame_size_),
+                          uint16_t(packet_size),
+                          uint8_t(padding_start),
+                          format_id,
+                          0};
+    const auto lookup = g_xma_decode_cache.Lookup(key, raw_frame_.data(), pcm_bytes);
+    if (lookup.hit) {
+      cache_hit = true;
+      handoff_decoded = true;
+      self_loop_silent_ = lookup.silent && matches_prev_frame;
+      save_last_frame();
+      g_xma_decode_telemetry.Record(
+          lookup.silent ? XmaDecodeTelemetry::Outcome::kSilentHit
+                        : XmaDecodeTelemetry::Outcome::kCacheHit,
+          0);
+    }
+  }
+
+  if (!cache_hit) {
+    self_loop_silent_ = false;
+    uint64_t prime_count = 0;
+    uint64_t total_decode_ns = 0;
+    // Restore exact FFmpeg overlap state (out[0..256), prev_block_len) if a
+    // previous cache hit skipped decoding the immediately preceding frame.
+    // For xmaframes, the output overlap tail depends strictly on that single
+    // preceding frame's bitstream, so one prime decode is bit-exact.
+    if (ff_state_hash1_ != prev_hash1_ || ff_state_hash2_ != prev_hash2_ ||
+        ff_state_format_ != prev_format_) {
+      if (last_frame_valid_ && prev_format_ == format_id && last_frame_size_ >= 3 &&
+          last_frame_bytes_.size() >= last_frame_size_) {
+        uint8_t* const saved_pkt_data = av_packet_->data;
+        const int saved_pkt_size = av_packet_->size;
+        av_packet_->data = last_frame_bytes_.data();
+        av_packet_->size = int(last_frame_size_);
+        const int64_t prime_start_ns = XmaDecodeTelemetry::NowNs();
+        const bool primed = DecodePacket(av_context_, av_packet_, av_frame_);
+        total_decode_ns +=
+            uint64_t(std::max<int64_t>(0, XmaDecodeTelemetry::NowNs() - prime_start_ns));
+        ++prime_count;
+        av_packet_->data = saved_pkt_data;
+        av_packet_->size = saved_pkt_size;
+        if (primed && av_frame_->nb_samples == int(kSamplesPerFrame)) {
+          av_frame_unref(av_frame_);
+          ff_state_hash1_ = prev_hash1_;
+          ff_state_hash2_ = prev_hash2_;
+          ff_state_format_ = prev_format_;
+        } else {
+          decoder_reset_pending_ = true;
+          if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) < 0) {
+            data->error_status = 4;
+            g_xma_decode_telemetry.Record(XmaDecodeTelemetry::Outcome::kMiss, total_decode_ns,
+                                          prime_count);
+            return;
+          }
+        }
+      } else if (prev_hash1_ != 0 || prev_hash2_ != 0) {
+        decoder_reset_pending_ = true;
+        if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) < 0) {
+          data->error_status = 4;
+          g_xma_decode_telemetry.Record(XmaDecodeTelemetry::Outcome::kMiss, total_decode_ns,
+                                        prime_count);
+          return;
+        }
+      }
+    }
+
+    const int64_t telemetry_start_ns = XmaDecodeTelemetry::NowNs();
+    handoff_decoded = DecodePacket(av_context_, av_packet_, av_frame_);
+    total_decode_ns +=
+        uint64_t(std::max<int64_t>(0, XmaDecodeTelemetry::NowNs() - telemetry_start_ns));
+    g_xma_decode_telemetry.Record(XmaDecodeTelemetry::Outcome::kMiss, total_decode_ns,
+                                  prime_count);
+  }
   if (handoff_decode_start) {
     const uint64_t decode_ns=handoff::Clock()-handoff_decode_start;
     const uint32_t channels=uint32_t(data->is_stereo)+1;
@@ -744,15 +1119,50 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     if(valid_frame && (handoff_frame_<=4 || signal.nonfinite || (signal.clipped && handoff_frame_%32==0)))
       handoff::Capture(handoff::Stage::Decoded,nullptr,kSamplesPerFrame,channels,GetSampleRate(data->sample_rate),id_,handoff_frame_,handoff_generation_,handoff_codec_epoch_,false,planes);
   }
-  if (!handoff_decoded || av_frame_->nb_samples != int(kSamplesPerFrame) ||
-      !av_frame_->data[0] || (data->is_stereo && !av_frame_->data[1])) {
+  if (!cache_hit &&
+      (!handoff_decoded || av_frame_->nb_samples != int(kSamplesPerFrame) ||
+       !av_frame_->data[0] || (data->is_stereo && !av_frame_->data[1]))) {
     // No loop count/cursor change is committed for a failed decode.
+    ff_state_hash1_ = 0;
+    ff_state_hash2_ = 0;
+    ff_state_format_ = 0;
+    prev_hash1_ = 0;
+    prev_hash2_ = 0;
+    prev_format_ = 0;
+    last_frame_valid_ = false;
+    self_loop_silent_ = false;
     data->error_status = 4;
     return;
   }
   if (handoff_decoded) {
-    ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
-                 raw_frame_.data());
+    if (!cache_hit) {
+      ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
+                   raw_frame_.data());
+      const XmaCacheKey store_key{prev_hash1_,
+                                  prev_hash2_,
+                                  curr_hash.h1,
+                                  curr_hash.h2,
+                                  uint16_t(packet_info.current_frame_size_),
+                                  uint16_t(packet_size),
+                                  uint8_t(padding_start),
+                                  format_id,
+                                  0};
+      ff_state_hash1_ = curr_hash.h1;
+      ff_state_hash2_ = curr_hash.h2;
+      ff_state_format_ = format_id;
+      if (use_cache) {
+        const bool is_silent = AllZeroBytes(raw_frame_.data(), pcm_bytes);
+        g_xma_decode_cache.Put(store_key, raw_frame_.data(), pcm_bytes, is_silent);
+        self_loop_silent_ = is_silent && matches_prev_frame;
+        save_last_frame();
+      } else {
+        prev_hash1_ = curr_hash.h1;
+        prev_hash2_ = curr_hash.h2;
+        prev_format_ = format_id;
+        last_frame_valid_ = false;
+        self_loop_silent_ = false;
+      }
+    }
     current_frame_remaining_subframes_ = 4 << data->is_stereo;
 
     // Loop end: limit output to subframes 0..loop_subframe_end.

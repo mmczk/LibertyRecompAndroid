@@ -6,6 +6,7 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <pthread.h>
+#include <unistd.h>
 #endif
 #include "native_pipeline_stats.h"
 #include "native_gpu_counters.h"
@@ -390,7 +391,7 @@ REXCVAR_DEFINE_UINT32(gta4_native_loop_watchdog_budget, 16384, "GTA IV/Graphics/
 // PS 2673E2AF (VS 0872615B, an 8400-vertex deferred light volume) hangs the
 // Adreno 650 under Turnip near water and at the bridge (VFD/VBIF busy, SP idle);
 // with it skipped, five dives and bridge play stayed clean.
-REXCVAR_DEFINE_STRING(gta4_native_skip_pixel_shaders, "2673E2AF", "GTA IV/Graphics/Native Renderer",
+REXCVAR_DEFINE_STRING(gta4_native_skip_pixel_shaders, "", "GTA IV/Graphics/Native Renderer",
                       "Comma-separated pixel shader hash prefixes whose draws are not recorded");
 REXCVAR_DEFINE_UINT32(gta4_native_debug_skip_gpu_range, 0, "GTA IV/Diagnostics",
                       "TEMP: skip draws of one GPU range (performance::GpuRange + 1; 0 = none)");
@@ -468,6 +469,12 @@ REXCVAR_DEFINE_STRING(
               "zpass-back", "zpass-both", "x890-zpass-back", "lequal-front", "lequal-back",
               "lequal-both"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(
+    gta4_native_light_test, "off", "GTA IV/Diagnostics",
+    "Local light test for lights that go dark near the camera (tunnels, interiors): off, "
+    "no-stencil (contributions skip the volume's stencil) or no-clamp (volumes marked without "
+    "depth clamp)")
+    .allowed({"off", "no-stencil", "no-clamp"});
 REXCVAR_DEFINE_BOOL(gta4_native_light_ps9_stencil_bypass, false, "GTA IV/Diagnostics",
                     "Diagnostic-only stencil bypass for fillerVolumePoint PS9 accumulation draws")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -577,6 +584,11 @@ REXCVAR_DEFINE_UINT32(
     rex::graphics::gta4_native::kNativeTextureBudgetPollFrames, "GTA IV/Graphics/Native Renderer",
     "Frames between native texture memory-budget pressure checks (0 checks every frame)")
     .range(0, 3600);
+REXCVAR_DEFINE_UINT32(
+    gta4_native_texture_retention_frames, 0, "GTA IV/Graphics/Native Renderer",
+    "Frames an unused CPU-reproducible texture stays cached before eviction "
+    "(0 = auto: 1800 on >=12 GiB RAM when not under pressure, 600 otherwise)")
+    .range(0, 36000);
 REXCVAR_DEFINE_UINT32(
     gta4_native_texture_memory_limit_mb, 0, "GTA IV/Graphics/Native Renderer",
     "Optional native texture heap budget cap in MiB (0 uses the Vulkan driver budget)");
@@ -6280,10 +6292,10 @@ void Gta4NativeGraphicsSystem::TextureWatchMain() {
   std::vector<ChangedTexture> changed;
   std::unique_lock lock(texture_watch_mutex_);
   while (!texture_watch_stop_) {
-    // Ten passes a second (a pass over a few thousand textures reads ~1 MB):
+    // Four passes a second (a pass over a few thousand textures reads ~1 MB):
     // the map's tiles, streamed in where others were as it zooms, are wrong
-    // for a moment at most.
-    texture_watch_condition_.wait_for(lock, std::chrono::milliseconds(100),
+    // for a moment at most, while keeping background CPU/heat low.
+    texture_watch_condition_.wait_for(lock, std::chrono::milliseconds(250),
                                       [this] { return texture_watch_stop_; });
     if (texture_watch_stop_) break;
     for (WatchedTexture& added : texture_watch_added_) watched.push_back(std::move(added));
@@ -7331,7 +7343,8 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
           };
           fixed.depth_clamp_enable =
               ShouldEnableNativeDepthClampForDraw(fixed.depth_clamp_enable != 0,
-                                                  IsLocalStencilSetup(command.lighting),
+                                                  IsLocalStencilSetup(command.lighting) &&
+                                                      REXCVAR_GET(gta4_native_light_test) != "no-clamp",
                                                   stencil_volume_state)
                   ? 1u
                   : 0u;
@@ -20545,13 +20558,36 @@ void Gta4NativeGraphicsSystem::EvictNativeTextureImages(uint32_t submitted_frame
     texture_budget_pressure_active_ = pressure_after_poll;
   }
 
+  const uint32_t configured_retention = REXCVAR_GET(gta4_native_texture_retention_frames);
+  const auto effective_retention = [configured_retention](bool pressure) -> uint32_t {
+    if (pressure) {
+      return configured_retention
+                 ? std::min(configured_retention, kNativeTextureCacheRetentionFrames)
+                 : kNativeTextureCacheRetentionFrames;
+    }
+    if (configured_retention) return configured_retention;
+#if defined(__ANDROID__)
+    static const bool kHighRamDevice = [] {
+      const long pages = sysconf(_SC_PHYS_PAGES);
+      const long page_size = sysconf(_SC_PAGE_SIZE);
+      if (pages <= 0 || page_size <= 0) return false;
+      const uint64_t total_bytes = uint64_t(pages) * uint64_t(page_size);
+      return total_bytes >= 12ull * 1024ull * 1024ull * 1024ull;
+    }();
+    return kHighRamDevice ? kNativeTextureCacheRetentionFramesHighRam
+                          : kNativeTextureCacheRetentionFrames;
+#else
+    return kNativeTextureCacheRetentionFrames;
+#endif
+  };
+  const uint32_t retention_frames = effective_retention(texture_budget_pressure_active_);
   std::vector<Candidate> candidates;
   auto consider = [&](uint64_t generation, const NativeTextureImage* image) {
     if (!image || !image->source ||
         !CanDiscardNativeTextureImageContents(image->source->gpu_produced, !image->source->payload.empty()) ||
         protected_texture_generations_.contains(generation)) return;
     if (!allocation_recovery && !ShouldEvictNativeTextureCandidate(false, true, submitted_frame,
-          image->last_used_frame, kNativeTextureCacheRetentionFrames)) return;
+          image->last_used_frame, retention_frames)) return;
     candidates.push_back({{image->last_use_serial, generation}, image->memory_heap, image->allocation_size});
   };
   if (allocation_recovery) {
@@ -20612,10 +20648,11 @@ void Gta4NativeGraphicsSystem::EvictNativeTextureImages(uint32_t submitted_frame
            UpdateNativeTexturePressure(texture_budget_pressure_active_, budgets.available,
                                        budgets.usage[candidate.memory_heap],
                                        budgets.budget[candidate.memory_heap]));
+      const uint32_t candidate_retention = effective_retention(budget_pressure);
       if (!allocation_recovery &&
           !ShouldEvictNativeTextureCandidate(false, budget_pressure, submitted_frame,
                                              image->second->last_used_frame,
-                                             kNativeTextureCacheRetentionFrames)) {
+                                             candidate_retention)) {
         continue;
       }
 
@@ -20629,7 +20666,7 @@ void Gta4NativeGraphicsSystem::EvictNativeTextureImages(uint32_t submitted_frame
             allocation_recovery ? "allocation-recovery" : budget_pressure ? "budget-pressure" : "unused-age",
             fmt::format("poll-frame={} retention={} pressure={} recovery={} heap={} heap-usage={} heap-budget={} "
                         "configured-cap={} protected=false candidates={} queued={}",
-                submitted_frame, kNativeTextureCacheRetentionFrames, budget_pressure, allocation_recovery,
+                submitted_frame, candidate_retention, budget_pressure, allocation_recovery,
                 candidate.memory_heap, candidate.memory_heap < budgets.heap_count ? budgets.usage[candidate.memory_heap] : 0,
                 candidate.memory_heap < budgets.heap_count ? budgets.budget[candidate.memory_heap] : 0,
                 configured_limit_bytes, candidates.size(), render_queue_.size()));
@@ -31581,6 +31618,14 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       }
     }
 
+    if (!light_stencil_bypass_command && queued_command.fixed_function_state.stencil_enable &&
+        queued_command.lighting.role == LightPassRole::kLocalContribution &&
+        REXCVAR_GET(gta4_native_light_test) == "no-stencil") {
+      light_stencil_bypass_command.emplace(queued_command);
+      light_stencil_bypass_command->fixed_function_state.stencil_enable = 0;
+      command_pointer = &*light_stencil_bypass_command;
+    }
+
     const std::string stencil_face_probe = REXCVAR_GET(gta4_native_light_stencil_face_probe);
     constexpr uint64_t kDeferredLightingVs1Hash = 0xA97B1F043F720396ull;
     uint64_t stencil_face_probe_instance = 0;
@@ -35195,6 +35240,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
           !PhoneTraceConfig().readbacks && !selected_light_stencil_setup_draw && !light_color_delta_draw &&
           !postfx_scheduler.scene_capture_pending() &&
           !REXCVAR_GET(gta4_native_light_ps9_stencil_bypass) &&
+          REXCVAR_GET(gta4_native_light_test) == "off" &&
           REXCVAR_GET(gta4_native_light_ps9_stencil_probe) == "original" &&
           REXCVAR_GET(gta4_native_light_stencil_face_probe) == "original" &&
           !CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeProbes)) {

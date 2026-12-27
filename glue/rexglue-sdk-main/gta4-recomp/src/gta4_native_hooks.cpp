@@ -477,6 +477,8 @@ struct ActiveNativeCommandCapture {
 };
 
 thread_local ActiveNativeCommandCapture g_active_native_capture;
+std::atomic<int> g_native_captures_open{0};
+std::atomic<uint64_t> g_title_small_shadows_dropped{0};
 std::mutex g_cached_native_command_lists_mutex;
 std::unordered_map<uint32_t, std::shared_ptr<const CachedNativeCommandList>>
     g_cached_native_command_lists;
@@ -5042,6 +5044,8 @@ extern "C" void sub_828C01E0(PPCContext& ctx, uint8_t* base) {
   if (g_active_native_capture.active) {
     REXLOG_WARN("gta4-native-cache: replacing unfinished build object={:08X} commands={}",
                 g_active_native_capture.build_object, g_active_native_capture.commands.size());
+  } else {
+    g_native_captures_open.fetch_add(1, std::memory_order_relaxed);
   }
   g_active_native_capture = {};
   g_active_native_capture.active = true;
@@ -5070,6 +5074,7 @@ extern "C" void sub_828C0338(PPCContext& ctx, uint8_t* base) {
   const uint32_t command_list = output ? LoadU32(base, output) : 0;
   std::vector<CapturedNativeCommand> commands = std::move(g_active_native_capture.commands);
   g_active_native_capture = {};
+  g_native_captures_open.fetch_sub(1, std::memory_order_relaxed);
 
   if (command_list) {
     const size_t command_count = commands.size();
@@ -7167,9 +7172,55 @@ extern "C" void sub_82A3EDA8(PPCContext& ctx, uint8_t* base) {
   ctx.r3.u32 = 0;
 }
 
+// Small Object Shadows off: drop tiny sun-shadow draws on the game thread
+// before cross-thread command submission. Same test as the renderer: a
+// depth-only draw into a square depth surface of 512 or more.
+// Read via GetFlagByName once per guest frame because
+// gta4_native_shadow_min_indices lives in the librexgpu-gta4-native plugin.
+uint32_t CachedShadowMinIndices(uint8_t* base, uint32_t device) {
+  static std::atomic<uint32_t> cached_frame{UINT32_MAX};
+  static std::atomic<uint32_t> cached_minimum{0};
+  const uint32_t frame = LoadU32(base, device + kSubmittedFrameOffset);
+  if (cached_frame.load(std::memory_order_relaxed) != frame) {
+    uint32_t parsed = 0;
+    const std::string value = rex::cvar::GetFlagByName("gta4_native_shadow_min_indices");
+    for (char ch : value) {
+      if (ch < '0' || ch > '9') {
+        parsed = 0;
+        break;
+      }
+      parsed = parsed * 10u + uint32_t(ch - '0');
+    }
+    cached_minimum.store(parsed, std::memory_order_relaxed);
+    cached_frame.store(frame, std::memory_order_relaxed);
+  }
+  return cached_minimum.load(std::memory_order_relaxed);
+}
+
+bool DropSmallShadowDraw(uint8_t* base, uint32_t device, uint32_t index_count) {
+  if (!device) return false;
+  const uint32_t minimum = CachedShadowMinIndices(base, device);
+  if (!minimum || index_count >= minimum) return false;
+  if (LoadU32(base, device + 12432)) return false;  // color target bound: not the shadow map
+  const uint32_t depth = LoadU32(base, device + 12448);
+  if (!depth || (g_native_captures_open.load(std::memory_order_relaxed) &&
+                 g_active_native_capture.active)) {
+    return false;
+  }
+  const uint32_t packed = LoadU32(base, depth + 36);
+  const uint32_t width = (std::rotl(packed, 14) & 0x3FFF) + 1;
+  const uint32_t height = (std::rotl(packed, 29) & 0x7FFF) + 1;
+  if (width < 512 || width != height) return false;
+  g_title_small_shadows_dropped.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
 extern "C" void sub_82A3E348(PPCContext& ctx, uint8_t* base) {
   if (!IsNativeMode()) {
     __imp__sub_82A3E348(ctx, base);
+    return;
+  }
+  if (DropSmallShadowDraw(base, ctx.r3.u32, ctx.r7.u32)) {
     return;
   }
 
