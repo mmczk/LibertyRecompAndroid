@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <vector>
 
 #include <rex/kernel.h>
 #include <rex/memory.h>
@@ -285,6 +286,22 @@ class XmaContext {
   // Loop subframe precision state
   uint8_t loop_frame_output_limit_ = 0;
   bool loop_start_skip_pending_ = false;
+
+  // State-safe XMA->PCM decode cache tracking (guarded by lock_).
+  // ff_state_* identifies the last frame FFmpeg actually decoded into av_context_.
+  // prev_* identifies the last frame logically produced by this context.
+  uint64_t ff_state_hash1_ = 0;
+  uint64_t ff_state_hash2_ = 0;
+  uint8_t ff_state_format_ = 0;
+  uint64_t prev_hash1_ = 0;
+  uint64_t prev_hash2_ = 0;
+  uint8_t prev_format_ = 0;
+  uint32_t last_frame_size_ = 0;
+  uint32_t last_frame_size_bits_ = 0;
+  uint32_t last_padding_start_ = 0;
+  std::vector<uint8_t> last_frame_bytes_;
+  bool last_frame_valid_ = false;
+  bool self_loop_silent_ = false;
 };
 
 }  // namespace rex::audio
